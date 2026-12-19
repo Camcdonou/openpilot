@@ -327,3 +327,27 @@ class TestFordTronLongitudinal(unittest.TestCase):
     msgs = ctrl.tron_lead(CC, cs(10.4))
     self.assertEqual(len(msgs), 1)
     self.assertAlmostEqual(ctrl.v_cruise_ramp, before - SET_SPEED_RAMP_DECEL * DT_CTRL, places=6)
+
+  def test_tron_lead_born_at_camera_lead(self):
+    # a new phantom takes the camera's tracked lead range and range rate (Steer_Assist_Data -> CS.cam_lead_d/vr)
+    from types import SimpleNamespace
+
+    CI = self._make_ci(CAR.FORD_MAVERICK_MK1_5, alpha_long=True)
+    ctrl = CI.CC
+    CC = SimpleNamespace(enabled=True, longActive=True, actuators=SimpleNamespace(accel=-1.0))
+    out = SimpleNamespace(vEgo=10.4, yawRate=0.0, brakePressed=False,
+                          cruiseState=SimpleNamespace(enabled=True, speed=10.0))
+    base = dict(out=out, acc_set_speed=10.0, pca_off=True, acc_adaptive=True, acc_gap=3, gtw_unavailable=False,
+                ford_accel=-1.0)
+    ctrl.engaged_last = False
+    ctrl.v_cruise_ramp = None
+    ctrl.tron_lead(CC, SimpleNamespace(**base, cam_lead_d=0.0, cam_lead_vr=0.0))
+    self.assertLess(ctrl.lead.range, 20.0)  # no real lead: born at the following gap
+
+    ctrl.lead = None
+    ctrl.engaged_last = False
+    ctrl.v_cruise_ramp = None
+    msgs = ctrl.tron_lead(CC, SimpleNamespace(**base, cam_lead_d=31.9, cam_lead_vr=-2.0))
+    self.assertEqual(len(msgs), 1)
+    self.assertAlmostEqual(31.9, ctrl.lead.range, places=2)
+    self.assertAlmostEqual(-2.0, ctrl.lead.range_rate, places=2)

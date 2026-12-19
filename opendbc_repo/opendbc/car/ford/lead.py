@@ -562,10 +562,12 @@ def birth_range(accel: float, v_ego: float, follow: np.ndarray, gap: int, range_
 
 def lead_request(accel: float, v_ego: float, v_cruise: float, last: Lead | None, gap: int = 3,
                  gtw_unavailable: bool = False, override: bool = False, engaged: bool = True,
-                 distance_margin: bool = True) -> Lead | None:
+                 distance_margin: bool = True, real_lead: tuple[float, float] | None = None) -> Lead | None:
   # the lead this frame at the driver's gap setting (1 to 4) and gross train weight validity, while the gas is pressed with
   # override; None where no lead can be born. Asked for no less than the set-speed term, it is parked: placed for
-  # that term plus PARK_MARGIN, coming no nearer. Disengaged, it is parked as if set at the truck's own speed
+  # that term plus PARK_MARGIN, coming no nearer. Disengaged, it is parked as if set at the truck's own speed.
+  # real_lead is the camera's (range, range_rate) to a real tracked object, if any: a new lead is born there at that
+  # range rate, so the camera's fusion meets the same object instead of one born tens of metres nearer
   if not engaged:
     accel, v_cruise = 0.0, v_ego
   set_speed = set_speed_accel(v_ego, v_cruise)
@@ -586,6 +588,10 @@ def lead_request(accel: float, v_ego: float, v_cruise: float, last: Lead | None,
       birth_travel = birth_rr * BIRTH_HOLD + 0.5 * birth_rr * birth_rr / (RANGE_RATE_OPEN_STEP / DT_CTRL)
       rng = max(GAP, gap_range(v_ego, v_ego, gap) - birth_travel)
       return _clip(rng, birth_rr, 0.0, v_ego)
+    if engaged and real_lead is not None:
+      # born where the camera's real lead is at its range rate: the fusion meets the same object, so the lead doesn't
+      # jump nearer (it used to be born at the following gap for accel, e.g. 16 m against a real lead at 32 m)
+      return _clip(real_lead[0], real_lead[1], 0.0, v_ego)
     # a new lead starts at the truck's own speed
     rng = birth_range(accel, v_ego, follow, gap, range_offset)
     return _clip(rng, 0.0, 0.0, v_ego)

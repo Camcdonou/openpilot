@@ -41,6 +41,8 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
     self.acc_gap = 0                 # driver's ACC time-gap bars (1..4, AccTGap_D_Dsply in ACCDATA_3, 0x18A)
     self.gtw_unavailable = False     # gross train weight unavailable/faulty (GrossTrainWeight_M_Est >= 25400 kg in 0x44C)
     self.acc_set_speed = 0.0         # PCM requested ACC set speed (Veh_V_RqCcSet in EngVehicleSpThrottle2, 0x202, m/s)
+    self.cam_lead_d = 0.0            # camera's tracked lead range (CmbbObjDistLong_L_Actl, 0x3D7, m; 0 = no object)
+    self.cam_lead_vr = 0.0           # camera's tracked lead range rate (CmbbObjRelLong_V_Actl, 0x3D7, m/s)
 
   def update(self, can_parsers) -> tuple[structs.CarState, structs.CarStateSP]:
     cp = can_parsers[Bus.pt]
@@ -171,6 +173,14 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       self.gtw_unavailable = cp.vl["PowertrainData_9"]["GrossTrainWeight_M_Est"] >= 25400  # 25400=NoDataExists, 25500=Faulty (kg)
       rq_set_kph = cp.vl["EngVehicleSpThrottle2"]["Veh_V_RqCcSet"]  # PCM requested ACC set speed (kph, 0.5 kph/bit)
       self.acc_set_speed = rq_set_kph * CV.KPH_TO_MS if 0.0 < rq_set_kph < 255.0 else ret.cruiseState.speed  # m/s, fallback to display set speed
+      # the camera's tracked lead (CmbbObj* in Steer_Assist_Data, 0x3D7): a new phantom lead is born where it is
+      obj = cp_cam.vl["Steer_Assist_Data"]
+      if obj["CmbbObjConfdnc_D_Stat"] > 0:
+        self.cam_lead_d = float(obj["CmbbObjDistLong_L_Actl"])
+        self.cam_lead_vr = float(obj["CmbbObjRelLong_V_Actl"])
+      else:
+        self.cam_lead_d = 0.0
+        self.cam_lead_vr = 0.0
       # a hold isn't a cruise standstill: openpilot pulls away by moving its lead off, not with a resume press
       ret.cruiseState.standstill = False
       # openpilot can't drive the truck with Pre-Collision Assist on, in Normal Cruise (no adaptive cruise), or without
@@ -197,6 +207,7 @@ class CarState(CarStateBase, MadsCarState, CarStateExt):
       pt_messages.append(("Personality_Data_FD1", float('nan')))
       if CP.openpilotLongitudinalControl:  # alpha long also reads gross train weight (0x44C, 1 Hz) and ACC set speed (0x202, 50 Hz)
         pt_messages += [("PowertrainData_9", float('nan')), ("EngVehicleSpThrottle2", float('nan'))]
+        cam_messages.append(("Steer_Assist_Data", float('nan')))  # camera's tracked lead (0x3D7) for the phantom birth
     pt_parser = CANParser(DBC[CP.carFingerprint][Bus.pt], pt_messages, CanBus(CP).main)
     if 0x202 in pt_parser.message_states:
       # TRON 0x202 (EngVehicleSpThrottle2) uses SecOC bytes 8-15 instead of legacy DBC counter/checksum (matches ford.h)

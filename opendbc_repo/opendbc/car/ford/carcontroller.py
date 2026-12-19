@@ -257,8 +257,11 @@ class CarController(CarControllerBase):
 
     lead = None
     if CS.pca_off and CS.acc_adaptive and CS.acc_gap in FOLLOW_TABLE and not self.lost_lead_cancel:
+      # a new phantom is born where the camera's tracked lead is (Steer_Assist_Data, 0x3D7), when there is one
+      cam_d = getattr(CS, "cam_lead_d", 0.0)
+      real_lead = (cam_d, getattr(CS, "cam_lead_vr", 0.0)) if engaged and cam_d > 0.0 else None
       lead = lead_request(CC.actuators.accel, CS.out.vEgo, v_cruise, self.lead, CS.acc_gap, CS.gtw_unavailable,
-                          not CC.longActive, engaged, self.CP.carFingerprint not in NO_DISTANCE_MARGIN_CARS)
+                          not CC.longActive, engaged, self.CP.carFingerprint not in NO_DISTANCE_MARGIN_CARS, real_lead)
     self.lead = lead
 
     # cancel cruise on a lost lead or no lead (Pre-Collision Assist on, no gap setting, too slow for a new one),

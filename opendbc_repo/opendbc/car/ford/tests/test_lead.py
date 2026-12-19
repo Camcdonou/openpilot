@@ -14,8 +14,8 @@ from opendbc.car.ford.lead import (
 )
 
 
-def request(accel: float, v_ego: float, v_cruise: float, last: Lead | None, gap: int = 3) -> Lead:
-  lead = lead_request(accel, v_ego, v_cruise, last, gap)
+def request(accel: float, v_ego: float, v_cruise: float, last: Lead | None, gap: int = 3, **kwargs) -> Lead:
+  lead = lead_request(accel, v_ego, v_cruise, last, gap, **kwargs)
   assert lead is not None
   return lead
 
@@ -179,6 +179,24 @@ class TestFordLead(unittest.TestCase):
       self.assertAlmostEqual(lead.range + lead.range_rate * DT_CTRL, nxt.range, places=6)
       lead = nxt
     self.assertLess(lead.range_rate, 0.0)
+
+  def test_lead_born_at_the_real_lead(self):
+    # a new lead takes the camera's real lead range and range rate (clipped), not the following gap for accel
+    born = request(-1.27, 10.4, 20.0, None, gap=2, real_lead=(31.9, -5.0))
+    self.assertAlmostEqual(31.9, born.range, places=6)
+    self.assertAlmostEqual(MIN_RANGE_RATE, born.range_rate, places=6)
+    self.assertAlmostEqual(10.4 + born.range_rate, born.v_ground, places=6)
+    nxt = request(-1.27, 10.4, 20.0, born, gap=2, real_lead=(31.9, -5.0))
+    self.assertAlmostEqual(31.9 + born.range_rate * DT_CTRL, nxt.range, places=6)
+    self.assertAlmostEqual(born.range_rate, nxt.range_rate, places=6)
+    # no real lead: born at the following gap with no range rate; disengaged never uses the real lead
+    gap_born = request(-1.27, 10.4, 20.0, None, gap=2)
+    self.assertTrue(12.0 < gap_born.range < 20.0)
+    self.assertEqual(0.0, gap_born.range_rate)
+    dis = request(0.0, 10.4, 10.4, None, gap=2, engaged=False, real_lead=(31.9, -5.0))
+    assert dis is not None
+    self.assertEqual(0.0, dis.range_rate)
+    self.assertNotAlmostEqual(31.9, dis.range, places=1)
 
   def test_stop_and_go(self):
     # the lead stops in front of the truck, also when the truck brakes less than openpilot asks (it keeps STOP_RANGE),
