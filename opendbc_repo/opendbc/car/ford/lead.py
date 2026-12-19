@@ -453,6 +453,9 @@ PARK_MAX_CLOSING = 1.0  # m/s
 LOW_SPEED = 9.9  # m/s
 PULL_AWAY_SPEED = 2.0  # m/s
 PULL_AWAY_ACCEL = 1.5  # m/s^2
+# coming to a stop, the lead closes no slower than this while openpilot still asks to slow and it is above STOP_RANGE, so
+# the last metres go at 0.5 m/s instead of crawling at (range - STOP_RANGE) / STOP_TIME
+LOW_SPEED_CLOSING = 0.5  # m/s
 # the lead stops closing before the clip and opening before the 120 m clip, where its range would no longer follow
 # its range rate
 STOP_RANGE, FAR_RANGE = 4.0, 100.0  # m
@@ -607,7 +610,10 @@ def lead_request(accel: float, v_ego: float, v_cruise: float, last: Lead | None,
   elif v_ego < LOW_SPEED:
     # it moves as openpilot asks the truck to, never backward, and pulling away no more than PULL_AWAY_SPEED ahead
     ahead = min(PULL_AWAY_SPEED * float(np.clip(accel / PULL_AWAY_ACCEL, 0.0, 1.0)), max(0.0, (FAR_RANGE - rng) / STOP_TIME))
-    v_ground = min(max(last.v_ground + accel * DT_CTRL, 0.0, v_ego - max(0.0, (rng - STOP_RANGE) / STOP_TIME)), v_ego + ahead)
+    closing_cap = max(0.0, (rng - STOP_RANGE) / STOP_TIME)  # how fast it may close before STOP_RANGE
+    if not park and accel < 0.0 and rng > STOP_RANGE:
+      closing_cap = max(closing_cap, LOW_SPEED_CLOSING)
+    v_ground = min(max(last.v_ground + accel * DT_CTRL, 0.0, v_ego - closing_cap), v_ego + ahead)
     target = max(v_ground - v_ego, 0.0) if park else v_ground - v_ego
   else:
     closing = closing_speed(accel, v_ego, rng, follow, range_offset)

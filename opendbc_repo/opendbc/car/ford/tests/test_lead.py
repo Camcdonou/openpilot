@@ -8,7 +8,7 @@ from opendbc.car.ford.lead import (
   MIN_RANGE_RATE, PARK_HOLD_MARGIN, PARK_HOLD_MAX_OPENING,
   PARK_MAX_CLOSING, BIRTH_HOLD, BIRTH_SPEED, FAR_RANGE, FOLLOW_CLOSING_BP,
   FOLLOW_RANGE_BP, FOLLOW_SPEED_BP, FOLLOW_TABLE, LOST_LEAD_ARMING_FRAMES, LOST_LEAD_FAST_FRAMES, LOST_LEAD_MARGIN,
-  PARK_MARGIN, PULL_AWAY_SPEED, RANGE_RATE_OPEN_STEP, RANGE_RATE_STEP, SET_SPEED_RAMP_DECEL, STOP_RANGE,
+  LOW_SPEED_CLOSING, PARK_MARGIN, PULL_AWAY_SPEED, RANGE_RATE_OPEN_STEP, RANGE_RATE_STEP, SET_SPEED_RAMP_DECEL, STOP_RANGE,
   Lead, LostLead, distance_margin_offset, interp_rows, lead_azimuth, lead_holds, lead_request, ramp_set_speed,
   set_speed_accel
 )
@@ -202,6 +202,33 @@ class TestFordLead(unittest.TestCase):
         lead = request(accel, 0.0, 10.0, lead)
         self.assertLessEqual(lead.v_ground, PULL_AWAY_SPEED + 1e-6)
       self.assertAlmostEqual(ahead, lead.v_ground, places=6)
+
+  def test_low_speed_closing_floor(self):
+    # near a stop the lead closes at least LOW_SPEED_CLOSING while openpilot asks to slow, and stops closing at STOP_RANGE
+    lead = Lead(4.6, -0.5, 5.0, 1.2 - 0.5)
+    for _ in range(round(1.0 / DT_CTRL)):
+      lead = request(-0.5, 1.2, 20.0, lead, gap=3)
+      self.assertLessEqual(lead.range_rate, -LOW_SPEED_CLOSING + 0.01)
+    self.assertLess(lead.range, 4.2)
+    for _ in range(round(1.0 / DT_CTRL)):
+      lead = request(-0.5, 1.2, 20.0, lead, gap=3)
+    self.assertAlmostEqual(0.0, lead.range_rate, places=6)
+    self.assertGreaterEqual(lead.range, STOP_RANGE - 0.1)
+
+    # no floor while openpilot asks to hold speed (accel == 0) or while parked for the set speed
+    held = Lead(4.4, -0.05, 5.0, 1.2 - 0.05)
+    for _ in range(round(0.5 / DT_CTRL)):
+      held = request(0.0, 1.2, 20.0, held, gap=3)
+    self.assertGreater(held.range_rate, -0.1)
+    parked = request(0.0, 5.0, 5.0, Lead(4.4, -0.05, 5.0, 5.0 - 0.05), gap=3)
+    assert parked is not None
+    self.assertGreaterEqual(parked.range_rate, -LOW_SPEED_CLOSING + 1e-9)
+    # at or below STOP_RANGE it doesn't close further
+    below = Lead(STOP_RANGE, -0.2, 5.0, 0.3)
+    for _ in range(10):
+      below = request(-2.0, 0.5, 20.0, below, gap=3)
+    self.assertAlmostEqual(0.0, below.range_rate, places=2)
+    self.assertGreaterEqual(below.range, STOP_RANGE - 0.05)
 
   def test_ramp_set_speed(self):
     self.assertEqual(13.0, ramp_set_speed(None, 13.0, 8.9, engaged=True))
