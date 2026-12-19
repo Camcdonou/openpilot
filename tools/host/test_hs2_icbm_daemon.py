@@ -1858,5 +1858,74 @@ class TestCancelButton(unittest.TestCase):
         self.assertFalse(snap_stale.op_engaged)
 
 
+class TestRoute22Fixes(unittest.TestCase):
+    """Route 22 (2026-12-19): pre-brake vRel spike, and the slow pull-away after a standstill auto-resume."""
+
+    def test_prebrake_ignores_vrel_spike_when_the_gap_does_not_close(self) -> None:
+        # 14:49:28-42: lead ~116 m ahead, gap flat (116.6 -> 115.7 over 2 s) while the vision vRel jumped to -9.9 m/s
+        cfg = d.DaemonConfig(enable_mtsc=False, enable_vtsc=False, enable_lead_prebrake=True)
+        arb = d.TargetArbitrator(cfg)
+        sources = []
+        t = 0.0
+        while t < 4.0:  # steady car-following, 2.7 m/s closing, a_req well under 0.95
+            sources.append(arb.compute(make_snap(now=t, v_mph=47.2, cluster_mph=48, lead_status=True,
+                                                 lead_d_rel_m=116.5, lead_v_ms=18.4), saved_mph=48).source)
+            t = round(t + 0.25, 2)
+        while t < 5.0:  # the glitch: lead speed estimate 11.2 m/s (vRel -9.9) with the gap unchanged
+            sources.append(arb.compute(make_snap(now=t, v_mph=47.2, cluster_mph=48, lead_status=True,
+                                                 lead_d_rel_m=116.0, lead_v_ms=11.2), saved_mph=48).source)
+            t = round(t + 0.25, 2)
+        self.assertEqual(["cruise"] * len(sources), sources)
+
+    def test_prebrake_still_fires_when_the_gap_really_closes(self) -> None:
+        cfg = d.DaemonConfig(enable_mtsc=False, enable_vtsc=False, enable_lead_prebrake=True)
+        arb = d.TargetArbitrator(cfg)
+        t, d_m, fired = 0.0, 116.5, False
+        while t < 8.0:
+            dec = arb.compute(make_snap(now=t, v_mph=47.2, cluster_mph=48, lead_status=True,
+                                        lead_d_rel_m=d_m, lead_v_ms=18.4 if t < 3.0 else 13.0), saved_mph=48)
+            fired = fired or dec.source == "leadPrebrake"
+            if t >= 3.0:
+                d_m -= 2.0  # 8 m/s real closing from t=3.0
+            t = round(t + 0.25, 2)
+        self.assertTrue(fired)
+
+    def test_auto_resume_restore_not_capped_to_departing_lead(self) -> None:
+        cfg = d.DaemonConfig(enable_mtsc=False, enable_vtsc=False,
+                             enable_lead_prebrake=True, enable_auto_resume=True)
+        tr = d.BoundedButtonTransport(cfg)
+        tr.v_cruise_saved_mph = 45
+        # stopped behind the lead, set speed at the 15 mph floor
+        cmd0 = tr.step(make_snap(now=1.0, v_mph=0.0, cluster_mph=15, standstill=True, cruise_standstill=True,
+                                 lead_status=True, lead_d_rel_m=3.0, lead_v_ms=0.0))
+        self.assertIsNone(cmd0.button)
+        # lead departs -> auto-resume
+        cmd = tr.step(make_snap(now=2.0, v_mph=0.0, cluster_mph=15, standstill=True, cruise_standstill=True,
+                                lead_status=True, lead_d_rel_m=4.5, lead_v_ms=1.0))
+        self.assertEqual(cmd.button, "res")
+        # rolling: lead 20 m ahead at 18 mph (the old cap would hold recovery to 21 mph)
+        cmd2 = tr.step(make_snap(now=4.0, v_mph=2.0, cluster_mph=15,
+                                 lead_status=True, lead_d_rel_m=20.0, lead_v_ms=18.0 * d.MPH_TO_MS))
+        self.assertEqual(cmd2.button, "set_inc")
+        self.assertEqual(cmd2.target_mph, 45)
+        # after the window the departing-lead traffic cap is back (cluster 16 = the acked first press)
+        cmd3 = tr.step(make_snap(now=30.0, v_mph=2.0, cluster_mph=16,
+                                 lead_status=True, lead_d_rel_m=20.0, lead_v_ms=18.0 * d.MPH_TO_MS))
+        self.assertEqual(cmd3.button, "set_inc")
+        self.assertEqual(cmd3.target_mph, 21)
+
+    def test_resume_restore_window_cancelled_by_a_set_dec(self) -> None:
+        cfg = d.DaemonConfig(enable_mtsc=False, enable_vtsc=False, enable_lead_prebrake=True)
+        tr = d.BoundedButtonTransport(cfg)
+        tr.v_cruise_saved_mph = 45
+        tr.last_cluster_mph = 45
+        tr._resume_restore_until = 99.0
+        # a real closing lead: pre-brake target 15 mph lands under the current 45 -> set_dec
+        tr.step(make_snap(now=1.0, v_mph=45.0, cluster_mph=45, lead_status=True, lead_d_rel_m=30.0, lead_v_ms=0.0))
+        dec = tr.step(make_snap(now=1.25, v_mph=45.0, cluster_mph=45, lead_status=True, lead_d_rel_m=29.6, lead_v_ms=0.0))
+        self.assertEqual(dec.button, "set_dec")
+        self.assertLess(tr._resume_restore_until, 1.25)
+
+
 if __name__ == "__main__":
     unittest.main()

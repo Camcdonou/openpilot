@@ -405,8 +405,18 @@ class DaemonConfig:
     lead_prebrake_a_req_thresh: float = 0.95
     lead_prebrake_comfort_decel: float = 0.95
     lead_prebrake_persist_s: float = 0.20
+    # A vision vRel spike (route 22 14:49:28: -9.9 m/s for 0.4 s) is not a closing: when at least
+    # lead_prebrake_close_min_span_s of lead history exists, the gap must really have shrunk by
+    # lead_prebrake_min_close_m over the last lead_prebrake_close_window_s before pre-braking.
+    lead_prebrake_close_window_s: float = 2.0
+    lead_prebrake_close_min_span_s: float = 1.0
+    lead_prebrake_min_close_m: float = 4.0
     lead_follow_cap_max_d_m: float = 70.0
     lead_follow_cap_margin_mph: int = 3
+    # After a standstill auto-resume the set speed sits at the floor. For this long (or until the saved speed is
+    # reached) the climb back to saved is not capped to the departing lead's speed + margin: the truck should not
+    # crawl away at the lead's pace.
+    resume_restore_window_s: float = 15.0
     # Anti-surge tuning
     antisurge_min_gap_mph: float = 3.5
     antisurge_ramp_interval_s: float = 1.0
@@ -457,6 +467,7 @@ class TargetArbitrator:
         self._curve_last_seen_t: float = -1e9
         self._curve_active: bool = False
         self._lead_prebrake_start_t: float | None = None
+        self._lead_d_hist: list[tuple[float, float]] = []
         self._antisurge_active: bool = False
         self._antisurge_cap_mph: float = 255.0
         self._antisurge_last_step_t: float = 0.0
@@ -470,6 +481,7 @@ class TargetArbitrator:
         self._curve_last_seen_t = -1e9
         self._curve_active = False
         self._lead_prebrake_start_t = None
+        self._lead_d_hist.clear()
         self._antisurge_active = False
         self._antisurge_cap_mph = 255.0
         self._antisurge_last_step_t = 0.0
@@ -478,9 +490,38 @@ class TargetArbitrator:
         self._limit_ref_t = -1e9
         self._lead_left_since = None
 
+    def _lead_closure_ok(self) -> bool:
+        """Whether the lead distance history shows a real closing over the pre-brake window.
+
+        With at least lead_prebrake_close_min_span_s of history the gap must have shrunk by lead_prebrake_min_close_m
+        over the last lead_prebrake_close_window_s. Too little history (a lead that just appeared) passes, so the
+        first seconds of a real approach are unchanged.
+        """
+        if len(self._lead_d_hist) < 2:
+            return True
+        newest_t, newest_d = self._lead_d_hist[-1]
+        ref_t, ref_d = self._lead_d_hist[0]
+        for t, d in self._lead_d_hist:
+            if newest_t - t >= self.cfg.lead_prebrake_close_window_s:
+                ref_t, ref_d = t, d
+            else:
+                break
+        if newest_t - ref_t < self.cfg.lead_prebrake_close_min_span_s:
+            return True
+        return (ref_d - newest_d) >= self.cfg.lead_prebrake_min_close_m
+
     def compute(self, snap: VehicleSnapshot, saved_mph: int) -> TargetDecision:
         v_ego_mph = snap.v_ego_ms * MS_TO_MPH
         candidates: list[tuple[int, str, str]] = [(saved_mph, "cruise", "saved")]
+
+        # Track the lead's distance so the pre-brake can demand real closure, not just a vRel spike
+        if snap.lead_status:
+            self._lead_d_hist.append((snap.now, snap.lead_d_rel_m))
+            horizon = snap.now - 2.0 * self.cfg.lead_prebrake_close_window_s
+            while self._lead_d_hist and self._lead_d_hist[0][0] < horizon:
+                self._lead_d_hist.pop(0)
+        else:
+            self._lead_d_hist.clear()
 
         # 1. Curve slowdowns (MTSC / VTSC): 15 mph floor, 30% max drop cap, min drop + persistence entry
         curve_min_mph = max(self.cfg.floor_mph, int(round(saved_mph * (1.0 - self.cfg.curve_max_drop_frac))))
@@ -532,6 +573,9 @@ class TargetArbitrator:
                 and a_req >= self.cfg.lead_prebrake_a_req_thresh
                 and (saved_mph - v_lead_mph) >= 6.0
             )
+            if not self._lead_closure_ok():
+                closing_fast_raw = False
+                close_slowing_raw = False
             ttc_s = snap.lead_d_rel_m / v_rel_closing if v_rel_closing > 0.5 else 1e9
             lead_v_rel_ms = max(0.0, v_rel_closing)
             lead_ttc_s = ttc_s if ttc_s < 1e8 else 0.0
@@ -677,6 +721,9 @@ class BoundedButtonTransport:
         self._standstill_since: float | None = None
         self._standstill_lead_d_m: float | None = None
         self._last_resume_t: float = -1e9
+        # After an auto-resume the set speed is at the floor; until this time (or reaching saved) the traffic/lead cap
+        # does not hold the climb back to the saved speed.
+        self._resume_restore_until: float = -1e9
         # C2 dwell timers survive reset() so a quick re-engage after a slowdown still waits.
         self._last_auto_dec_t: float = -1e9
         self._last_hold_band_t: float = -1e9
@@ -711,6 +758,7 @@ class BoundedButtonTransport:
         self._sync_saved_mode = None
         self._standstill_since = None
         self._standstill_lead_d_m = None
+        self._resume_restore_until = -1e9
         self.arbitrator.reset()
 
     def _clear_memory(self, reason: str) -> None:
@@ -970,6 +1018,7 @@ class BoundedButtonTransport:
                     and snap.now >= self.driver_yield_until
                 ):
                     self._last_resume_t = snap.now
+                    self._resume_restore_until = snap.now + self.cfg.resume_restore_window_s
                     src_rsn = "cc_resume" if snap.cc_resume else "lead_departed"
                     return ActionCommand(
                         button="res",
@@ -1113,7 +1162,9 @@ class BoundedButtonTransport:
             and snap.lead_d_rel_m < self.cfg.lead_follow_cap_max_d_m
             and (v_ego_mph < self.v_cruise_saved_mph - 3.0 or snap.lead_v_ms * MS_TO_MPH < self.v_cruise_saved_mph - 3.0)
         )
-        if effective_target > snap.cluster_mph and (lead_limiting or v_ego_mph < self.cfg.floor_mph):
+        resume_restoring = (snap.now < self._resume_restore_until and self.v_cruise_saved_mph is not None
+                            and snap.cluster_mph < self.v_cruise_saved_mph)
+        if effective_target > snap.cluster_mph and (lead_limiting or v_ego_mph < self.cfg.floor_mph) and not resume_restoring:
             traffic_cap_mph = max(self.cfg.floor_mph, int(math.floor(v_ego_mph)) + self.cfg.lead_follow_cap_margin_mph)
             if snap.lead_status and snap.lead_d_rel_m < self.cfg.lead_follow_cap_max_d_m:
                 lead_cap_mph = max(self.cfg.floor_mph, int(math.ceil(max(0.0, snap.lead_v_ms) * MS_TO_MPH)) + self.cfg.lead_follow_cap_margin_mph)
@@ -1163,6 +1214,7 @@ class BoundedButtonTransport:
             self.pending_dec += 1
             self.last_tx_t = snap.now
             self._last_auto_dec_t = snap.now
+            self._resume_restore_until = -1e9
             if self.oldest_pending_t is None:
                 self.oldest_pending_t = snap.now
             return ActionCommand(
