@@ -12,6 +12,7 @@
 #
 # Off switch:   touch /data/hs2_icbm_autostart.disabled   (checked at boot and before every restart)
 # Debug switch: touch /data/hs2_icbm.debug                (appends --debug on next daemon start)
+# Vision-stop:  touch /data/hs2_icbm.vision_stop.disabled (appends --no-vision-stop on next daemon start)
 # Paths:        overridable with HS2_ICBM_<NAME> env vars.
 
 set -u
@@ -23,12 +24,13 @@ PORT=${HS2_ICBM_PORT:-/dev/ttyACM0}
 SESSION=${HS2_ICBM_SESSION:-hs2_icbm}
 DISABLE=${HS2_ICBM_DISABLE:-/data/hs2_icbm_autostart.disabled}
 DEBUG_FILE=${HS2_ICBM_DEBUG_FILE:-/data/hs2_icbm.debug}
+VSTOP_DISABLE=${HS2_ICBM_VSTOP_DISABLE:-/data/hs2_icbm.vision_stop.disabled}
 LOG=${HS2_ICBM_LOG:-/data/hs2_icbm_live.log}
 JSONL=${HS2_ICBM_JSONL:-/data/hs2_icbm_live.jsonl}
 ARCHIVE=${HS2_ICBM_ARCHIVE:-/data/hs2_icbm_logs}
 SUPLOG=${HS2_ICBM_SUPLOG:-/data/hs2_icbm_supervisor.log}
 KEEP=${HS2_ICBM_KEEP:-30}
-FLAGS=${HS2_ICBM_FLAGS:-"--live-tx --confirm-tx --vtsc --no-mtsc --lead-prebrake --antisurge --auto-resume --saved-restore --dynamic-gap --cancel-button --dashcam-lock --status-interval-s 5"}
+FLAGS=${HS2_ICBM_FLAGS:-"--live-tx --confirm-tx --vtsc --no-mtsc --lead-prebrake --antisurge --auto-resume --saved-restore --dynamic-gap --cancel-button --vision-stop --dashcam-lock --status-interval-s 5"}
 
 say() { echo "$(date -u +%FT%TZ) up=$(cut -d' ' -f1 /proc/uptime)s $*" >> "$SUPLOG"; }
 
@@ -62,6 +64,7 @@ supervise() {
     port_wait_logged=0
     local flags="$FLAGS"
     [ -e "$DEBUG_FILE" ] && flags="$flags --debug"
+    [ -e "$VSTOP_DISABLE" ] && flags="$flags --no-vision-stop"
     local started=$SECONDS
     say "daemon start: $(md5sum "$DAEMON" | cut -c1-8) --port $PORT $flags"
     # shellcheck disable=SC2086
@@ -83,7 +86,7 @@ tmux has-session -t "=$SESSION" 2>/dev/null && exit 0
 SELF=$(readlink -f "$0")
 # tmux is already running openpilot's session, so pass every resolved path explicitly.
 ENVS=""
-for k in DAEMON PY PORT SESSION DISABLE DEBUG_FILE LOG JSONL ARCHIVE SUPLOG KEEP FLAGS; do
+for k in DAEMON PY PORT SESSION DISABLE DEBUG_FILE VSTOP_DISABLE LOG JSONL ARCHIVE SUPLOG KEEP FLAGS; do
   ENVS+="HS2_ICBM_$k=$(printf %q "${!k}") "
 done
 tmux new-session -d -s "$SESSION" "env $ENVS /bin/bash $(printf %q "$SELF") --supervise"

@@ -1927,5 +1927,124 @@ class TestRoute22Fixes(unittest.TestCase):
         self.assertLess(tr._resume_restore_until, 1.25)
 
 
+class TestVisionStop(unittest.TestCase):
+    """Way B: above the 23.5 mph phantom band the e2e model stop request steps the set speed down into the band."""
+
+    @staticmethod
+    def _cfg(**kw):
+        return d.DaemonConfig(enable_mtsc=False, enable_vtsc=False, enable_lead_prebrake=False,
+                              enable_vision_stop=True, **kw)
+
+    def test_vision_stop_steps_set_speed_down_above_the_band(self) -> None:
+        arb = d.TargetArbitrator(self._cfg())
+        dec = arb.compute(make_snap(now=0.0, v_mph=45.0, cluster_mph=48, e2e_a_target_ms2=-1.8), saved_mph=48)
+        for i in range(1, 20):  # 1.0 s in 0.05 s ticks, 45 mph, e2e asks -1.8 m/s^2
+            dec = arb.compute(make_snap(now=round(i * 0.05, 3), v_mph=45.0, cluster_mph=48,
+                                        e2e_a_target_ms2=-1.8), saved_mph=48)
+        self.assertEqual(dec.source, "visionStop")
+        self.assertEqual(dec.target_mph, 21)
+        self.assertTrue(dec.reduction_active)
+
+    def test_vision_stop_needs_persistence(self) -> None:
+        arb = d.TargetArbitrator(self._cfg())
+        dec = arb.compute(make_snap(now=0.0, v_mph=45.0, cluster_mph=48, e2e_a_target_ms2=-1.8), saved_mph=48)
+        for i in range(1, 5):  # 0.2 s < 0.3 s persist
+            dec = arb.compute(make_snap(now=round(i * 0.05, 3), v_mph=45.0, cluster_mph=48,
+                                        e2e_a_target_ms2=-1.8), saved_mph=48)
+        self.assertEqual(dec.source, "cruise")
+        self.assertEqual(dec.target_mph, 48)
+
+    def test_vision_stop_ignores_mild_requests(self) -> None:
+        arb = d.TargetArbitrator(self._cfg())
+        dec = arb.compute(make_snap(now=0.0, v_mph=45.0, cluster_mph=48, e2e_a_target_ms2=-0.8), saved_mph=48)
+        for i in range(1, 20):
+            dec = arb.compute(make_snap(now=round(i * 0.05, 3), v_mph=45.0, cluster_mph=48,
+                                        e2e_a_target_ms2=-0.8), saved_mph=48)
+        self.assertEqual(dec.source, "cruise")
+
+    def test_vision_stop_ignores_requests_inside_the_band(self) -> None:
+        arb = d.TargetArbitrator(self._cfg())
+        dec = arb.compute(make_snap(now=0.0, v_mph=20.0, cluster_mph=48, e2e_a_target_ms2=-1.8), saved_mph=48)
+        for i in range(1, 20):  # below 23.5 mph the phantom itself handles the stop
+            dec = arb.compute(make_snap(now=round(i * 0.05, 3), v_mph=20.0, cluster_mph=48,
+                                        e2e_a_target_ms2=-1.8), saved_mph=48)
+        self.assertEqual(dec.source, "cruise")
+
+    def test_vision_stop_holds_while_asking_then_releases(self) -> None:
+        arb = d.TargetArbitrator(self._cfg())
+        t = 0.0
+        dec = arb.compute(make_snap(now=t, v_mph=45.0, cluster_mph=48, e2e_a_target_ms2=-1.8), saved_mph=48)
+        for _ in range(19):  # 1.0 s of asking
+            t += 0.05
+            dec = arb.compute(make_snap(now=round(t, 3), v_mph=45.0, cluster_mph=48, e2e_a_target_ms2=-1.8), saved_mph=48)
+        self.assertEqual(dec.source, "visionStop")
+        # the truck is now slowing under the phantom (inside the band): the model still asks -> hold the 21 mph target
+        t += 0.05
+        dec = arb.compute(make_snap(now=round(t, 3), v_mph=20.0, cluster_mph=21, e2e_a_target_ms2=-1.2), saved_mph=48)
+        self.assertEqual(dec.source, "visionStop")
+        self.assertEqual(dec.target_mph, 21)
+        # model stops asking (green): held 1.0 s, then released back to the saved target
+        for _ in range(10):  # 0.5 s of aTarget 0.0 -> still inside the 1.0 s release hold
+            t += 0.05
+            dec = arb.compute(make_snap(now=round(t, 3), v_mph=20.0, cluster_mph=21, e2e_a_target_ms2=0.0), saved_mph=48)
+        self.assertEqual(dec.source, "visionStop")
+        for _ in range(15):  # +0.75 s -> past the release hold
+            t += 0.05
+            dec = arb.compute(make_snap(now=round(t, 3), v_mph=20.0, cluster_mph=21, e2e_a_target_ms2=0.0), saved_mph=48)
+        self.assertEqual(dec.source, "cruise")
+        self.assertEqual(dec.target_mph, 48)
+
+    def test_vision_stop_is_off_by_default_and_can_be_disabled(self) -> None:
+        p = d.build_arg_parser()
+        self.assertFalse(p.parse_args([]).vision_stop)
+        self.assertTrue(p.parse_args(["--vision-stop"]).vision_stop)
+        self.assertFalse(p.parse_args(["--vision-stop", "--no-vision-stop"]).vision_stop)
+        self.assertFalse(d.DaemonConfig().enable_vision_stop)
+        arb = d.TargetArbitrator(d.DaemonConfig(enable_mtsc=False, enable_vtsc=False, enable_lead_prebrake=False))
+        dec = arb.compute(make_snap(now=0.0, v_mph=45.0, cluster_mph=48, e2e_a_target_ms2=-1.8), saved_mph=48)
+        for i in range(1, 20):
+            dec = arb.compute(make_snap(now=round(i * 0.05, 3), v_mph=45.0, cluster_mph=48,
+                                        e2e_a_target_ms2=-1.8), saved_mph=48)
+        self.assertEqual(dec.source, "cruise")
+
+    def test_vision_stop_drives_the_set_speed_down_to_the_band_target(self) -> None:
+        tr = d.BoundedButtonTransport(self._cfg())
+        tr.v_cruise_saved_mph = 48
+        tr.last_cluster_mph = 48
+        cluster = 48
+        presses = []
+        t = 0.0
+        while t < 8.0:
+            cmd = tr.step(make_snap(now=round(t, 3), v_mph=45.0, cluster_mph=cluster, e2e_a_target_ms2=-1.8))
+            if cmd.button == "set_dec":
+                presses.append(cmd.target_mph)
+                cluster -= 1  # cluster acks on the next tick
+            t += 0.05
+        self.assertGreaterEqual(len(presses), 27)
+        self.assertEqual(cluster, 21)
+        self.assertTrue(all(p == 21 for p in presses))
+        self.assertEqual(tr.last_decision.source, "visionStop")
+
+    def test_snapshot_takes_e2e_a_target_only_from_the_e2e_source(self) -> None:
+        cs, cc, lp_sp, rs = TestAuditHardening._fake_cereal()
+        fr = d.CerealFreshness()
+        now = 10.0
+        for svc in ("carState", "carControl", "longitudinalPlanSP", "radarState", "longitudinalPlan"):
+            fr.mark_updated(svc, now)
+        lp_e2e = SimpleNamespace(longitudinalPlanSource=d.PLAN_SOURCE_E2E, aTarget=-1.8)
+        snap = d.build_snapshot_from_cereal(now, cs, cc, lp_sp, rs, fr, 60, 2, False, 0, (), lp=lp_e2e)
+        self.assertAlmostEqual(snap.e2e_a_target_ms2, -1.8)
+        lp_lead = SimpleNamespace(longitudinalPlanSource=1, aTarget=-2.5)
+        snap2 = d.build_snapshot_from_cereal(now, cs, cc, lp_sp, rs, fr, 60, 2, False, 0, (), lp=lp_lead)
+        self.assertIsNone(snap2.e2e_a_target_ms2)
+        snap3 = d.build_snapshot_from_cereal(now, cs, cc, lp_sp, rs, fr, 60, 2, False, 0, ())
+        self.assertIsNone(snap3.e2e_a_target_ms2)
+        fr.mark_updated("carState", now + 1.5)
+        fr.mark_updated("carControl", now + 1.5)
+        fr.mark_updated("carState", now + 3.0)
+        snap4 = d.build_snapshot_from_cereal(now + 3.0, cs, cc, lp_sp, rs, fr, 60, 2, False, 0, (), lp=lp_e2e)
+        self.assertIsNone(snap4.e2e_a_target_ms2)
+
+
 if __name__ == "__main__":
     unittest.main()

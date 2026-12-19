@@ -23,6 +23,7 @@ Every driving feature has its own `--<feature>` / `--no-<feature>` CLI toggle:
 | Saved-speed restore after brake | `--saved-restore` / `--no-saved-restore` (default: off) | if you brake while the daemon has lowered the set speed, a `Res` within 180 s climbs back to your pre-slowdown speed (`Set+` engage still sets current speed) |
 | Dynamic follow gap | `--dynamic-gap` / `--no-dynamic-gap` (default: off) | cycles `Gap` from 3 speed bands (`--gap-band-edges` `35,55`, `--gap-band-bars` `1,2,2`) + rain wiper `+1` bar + highway same-speed close cut-in drop to Bar 1; no presses below 15 mph |
 | Cancel press on openpilot cancel | `--cancel-button` / `--no-cancel-button` (default: off) | presses the SCCM **Cancel** button (`0x083` `CcAslButtnCnclPress` on HS2) when the Ford lost-lead latch (`carState.longitudinalLost`) is set, or for 1 s after an openpilot disengage (`carControl.enabled` true→false) while `carControl.cruiseControl.cancel` is up; retries every 0.5 s while PCM ACC is still engaged. Never presses while openpilot is idle on stock ACC |
+| Vision stop above the phantom band | `--vision-stop` / `--no-vision-stop` (default: off) | reads `longitudinalPlan`: while the e2e plan is the winning source and `aTarget` is at or below −1.5 m/s² for 0.3 s above 23.5 mph (where the synthetic lead cannot exist), steps the set speed down to 21 mph so the phantom lead can finish the stop below the band; released 1.0 s after the model stops asking |
 | Dashcam lock | `--dashcam-lock` / `--no-dashcam-lock` (default: on) | polls BluePilot's `OpenpilotEnabledToggle` switch once/s; sends nothing while off (changes apply only with cruise off or at standstill) |
 | Enhanced logging | `--debug` / `--no-debug` (default: off) | logs state transitions, cluster ACK deltas, physical RX buttons, dynamic-gap state changes, and pre-brake candidate probes |
 
@@ -124,7 +125,7 @@ host unit tests, this README, and a 1-line autostart hook in `launch_openpilot.s
 4. Wire the adapter (see **Hardware**) and plug it in. At boot `launch_openpilot.sh` calls
    `tools/device/hs2_icbm_autostart.sh`, which starts the supervisor in tmux session `hs2_icbm` and runs:
    ```
-   --live-tx --confirm-tx --vtsc --no-mtsc --lead-prebrake --antisurge --auto-resume --saved-restore --dynamic-gap --dashcam-lock --status-interval-s 5
+   --live-tx --confirm-tx --vtsc --no-mtsc --lead-prebrake --antisurge --auto-resume --saved-restore --dynamic-gap --cancel-button --vision-stop --dashcam-lock --status-interval-s 5
    ```
    It waits for `/dev/ttyACM0` and restarts the daemon if it exits. **It sends live frames as soon as the adapter
    is present**; touch `/data/hs2_icbm_autostart.disabled` before plugging in if you want to run only the
@@ -135,6 +136,8 @@ host unit tests, this README, and a 1-line autostart hook in `launch_openpilot.s
 touch /data/hs2_icbm_autostart.disabled
 # enable enhanced --debug logging on next daemon start (remove file to turn off)
 touch /data/hs2_icbm.debug
+# turn the vision-stop flag off (appends --no-vision-stop) on next daemon start (remove file to re-enable)
+touch /data/hs2_icbm.vision_stop.disabled
 # stop / restart supervisor (reboot re-arms unless .disabled exists)
 tmux kill-session -t hs2_icbm
 bash /data/openpilot/tools/device/hs2_icbm_autostart.sh

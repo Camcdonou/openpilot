@@ -47,6 +47,7 @@ ADDR_18A = 0x18A
 MS_TO_MPH = 2.2369362920544
 MPH_TO_MS = 1.0 / MS_TO_MPH
 V_UNSET_MS = 90.0  # > ~201 mph; sunnypilot V_CRUISE_UNSET is 255.0
+PLAN_SOURCE_E2E = 4  # cereal log.capnp LongitudinalPlan.LongitudinalPlanSource.e2e (cruise 0, lead0 1, lead1 2, lead2 3)
 
 # Verified in ford_lincoln_base_pt.dbc BO_ 131 Steering_Data_FD1 (WiprFront_D_Stat, byte 0 bits 3..0 [C][V]):
 # 4=MAN_INT_ON, 5=MAN_LOW, 6=MAN_HIGH, 9=AUTO_LOW, 10=AUTO_HIGH (ignores 0..3 off, 7 mist, 8 wash, 15 nodata)
@@ -353,6 +354,9 @@ class VehicleSnapshot:
     cancel_requested: bool = False
     longitudinal_lost: bool = False
     op_engaged: bool = False  # carControl.enabled (openpilot engaged)
+    # openpilot longitudinalPlan: e2e model accel request (m/s^2), only when e2e is the winning plan source; None
+    # when the plan is stale, not subscribed, or another source won
+    e2e_a_target_ms2: float | None = None
 
 
 @dataclasses.dataclass
@@ -389,6 +393,10 @@ class DaemonConfig:
     enable_saved_restore: bool = False
     enable_dynamic_gap: bool = False
     enable_cancel_button: bool = False
+    # Vision stop above the phantom band (Way B): the synthetic lead cannot exist above 23.5 mph, so when the e2e
+    # model asks to stop above it, step the set speed down to vision_stop_target_mph (inside the band) and let the
+    # phantom finish the stop. Release once the model stops asking.
+    enable_vision_stop: bool = False
     # Cancel button retry cadence while openpilot asks to cancel and PCM ACC is still engaged (s)
     cancel_retry_s: float = 0.5
     # how long an openpilot disengage (carControl.enabled true -> false) keeps a cc.cruiseControl.cancel eligible (s)
@@ -417,6 +425,14 @@ class DaemonConfig:
     # reached) the climb back to saved is not capped to the departing lead's speed + margin: the truck should not
     # crawl away at the lead's pace.
     resume_restore_window_s: float = 15.0
+    # Vision stop above the phantom band tuning: trigger on source==e2e with aTarget <= -trigger for persist_s while
+    # above the band; hold while aTarget <= -release; release release_hold_s after the model stops asking.
+    vision_stop_trigger_a_ms2: float = 1.5
+    vision_stop_release_a_ms2: float = 0.5
+    vision_stop_persist_s: float = 0.30
+    vision_stop_release_hold_s: float = 1.0
+    vision_stop_band_mph: float = 23.5  # LEAD_MAX_SPEED (10.5 m/s)
+    vision_stop_target_mph: int = 21
     # Anti-surge tuning
     antisurge_min_gap_mph: float = 3.5
     antisurge_ramp_interval_s: float = 1.0
@@ -466,6 +482,9 @@ class TargetArbitrator:
         self._curve_start_t: float | None = None
         self._curve_last_seen_t: float = -1e9
         self._curve_active: bool = False
+        self._vision_stop_start_t: float | None = None
+        self._vision_stop_active: bool = False
+        self._vision_stop_last_t: float = -1e9
         self._lead_prebrake_start_t: float | None = None
         self._lead_d_hist: list[tuple[float, float]] = []
         self._antisurge_active: bool = False
@@ -480,6 +499,9 @@ class TargetArbitrator:
         self._curve_start_t = None
         self._curve_last_seen_t = -1e9
         self._curve_active = False
+        self._vision_stop_start_t = None
+        self._vision_stop_active = False
+        self._vision_stop_last_t = -1e9
         self._lead_prebrake_start_t = None
         self._lead_d_hist.clear()
         self._antisurge_active = False
@@ -555,6 +577,32 @@ class TargetArbitrator:
         elif (snap.now - self._curve_last_seen_t) > self.cfg.curve_entry_gap_tol_s:
             self._curve_start_t = None
             self._curve_active = False
+
+        # 1b. Vision stop above the phantom band: the e2e model wants to stop but the synthetic lead only exists at or
+        # below 23.5 mph, so walk the set speed down into the band; the phantom then finishes the stop below it.
+        if self.cfg.enable_vision_stop:
+            a_e2e = snap.e2e_a_target_ms2
+            asking = a_e2e is not None and a_e2e <= -self.cfg.vision_stop_trigger_a_ms2
+            holding = a_e2e is not None and a_e2e <= -self.cfg.vision_stop_release_a_ms2
+            if self._vision_stop_active:
+                if holding:
+                    self._vision_stop_last_t = snap.now
+                elif (snap.now - self._vision_stop_last_t) >= self.cfg.vision_stop_release_hold_s:
+                    self._vision_stop_active = False
+                    self._vision_stop_start_t = None
+            elif asking and snap.v_ego_ms > self.cfg.vision_stop_band_mph * MPH_TO_MS:
+                if self._vision_stop_start_t is None:
+                    self._vision_stop_start_t = snap.now
+                elif (snap.now - self._vision_stop_start_t) >= self.cfg.vision_stop_persist_s:
+                    self._vision_stop_active = True
+                    self._vision_stop_last_t = snap.now
+            else:
+                self._vision_stop_start_t = None
+            if self._vision_stop_active:
+                tgt = max(self.cfg.floor_mph, self.cfg.vision_stop_target_mph)
+                if tgt < saved_mph:
+                    a_txt = f"{a_e2e:.2f}" if a_e2e is not None else "-"
+                    candidates.append((tgt, "visionStop", f"e2e a={a_txt}"))
 
         # 2. Smooth lead pre-braking (only for real slowdowns/stops; hands-off in steady car-following)
         lead_probe: dict[str, Any] | None = None
@@ -1720,6 +1768,7 @@ def build_snapshot_from_cereal(
     wiper_stat: int,
     phys_hits: list[str] | tuple[str, ...],
     dry_run: bool = False,
+    lp: Any | None = None,
 ) -> VehicleSnapshot:
     """Assemble a VehicleSnapshot, failing safe to disengaged/absent on stale Cereal inputs."""
     cs_fresh = freshness.is_fresh("carState", now, CAR_STATE_STALE_S)
@@ -1731,6 +1780,12 @@ def build_snapshot_from_cereal(
     scc_map = lp_sp.smartCruiseControl.map
     scc_vis = lp_sp.smartCruiseControl.vision
     lead_present = rs_fresh and bool(rs.leadOne.present)
+
+    # the e2e model's accel ask only counts when e2e is the winning longitudinalPlan source
+    e2e_a_target: float | None = None
+    if lp is not None and freshness.is_fresh("longitudinalPlan", now, PLANNER_STALE_S) and \
+        int(lp.longitudinalPlanSource) == PLAN_SOURCE_E2E:
+        e2e_a_target = float(lp.aTarget)
 
     return VehicleSnapshot(
         now=now,
@@ -1762,6 +1817,7 @@ def build_snapshot_from_cereal(
         cancel_requested=bool(getattr(cc.cruiseControl, "cancel", False)) if cc_fresh else False,
         longitudinal_lost=bool(getattr(cs, "longitudinalLost", False)) if cs_fresh else False,
         op_engaged=bool(getattr(cc, "enabled", False)) if cc_fresh else False,
+        e2e_a_target_ms2=e2e_a_target,
     )
 
 
@@ -1829,6 +1885,7 @@ def run_daemon(args: argparse.Namespace) -> int:
         enable_saved_restore=args.saved_restore,
         enable_dynamic_gap=args.dynamic_gap,
         enable_cancel_button=args.cancel_button,
+        enable_vision_stop=args.vision_stop,
         gap_band_edges_mph=args.gap_band_edges,
         gap_band_bars=args.gap_band_bars,
     )
@@ -1858,13 +1915,16 @@ def run_daemon(args: argparse.Namespace) -> int:
         f"[HS2-ICBM] Features: vtsc={cfg.enable_vtsc} mtsc={cfg.enable_mtsc} "
         f"leadPrebrake={cfg.enable_lead_prebrake} antiSurge={cfg.enable_antisurge} "
         f"autoResume={cfg.enable_auto_resume} savedRestore={cfg.enable_saved_restore} "
-        f"dynamicGap={cfg.enable_dynamic_gap} cancelButton={cfg.enable_cancel_button} dashcamLock={args.dashcam_lock}",
+        f"dynamicGap={cfg.enable_dynamic_gap} cancelButton={cfg.enable_cancel_button} "
+        f"visionStop={cfg.enable_vision_stop} dashcamLock={args.dashcam_lock}",
         flush=True,
     )
 
     services = ["carState", "carControl", "longitudinalPlanSP", "radarState"]
     if cfg.enable_dynamic_gap:
         services.append("can")
+    if cfg.enable_vision_stop:
+        services.append("longitudinalPlan")
     sm = messaging.SubMaster(services)
     freshness = CerealFreshness()
 
@@ -1928,6 +1988,7 @@ def run_daemon(args: argparse.Namespace) -> int:
             cc = sm["carControl"]
             lp_sp = sm["longitudinalPlanSP"]
             rs = sm["radarState"]
+            lp_plan = sm["longitudinalPlan"] if cfg.enable_vision_stop else None
 
             real_cluster_mph = int(round(cs.cruiseState.speedCluster * MS_TO_MPH)) if cs.cruiseState.speedCluster > 0 else 0
             if dry_run:
@@ -1951,6 +2012,7 @@ def run_daemon(args: argparse.Namespace) -> int:
                 wiper_stat=link.last_wiper_stat,
                 phys_hits=phys_hits,
                 dry_run=dry_run,
+                lp=lp_plan,
             )
 
             if debug and snap.physical_rx_buttons and (
@@ -2172,6 +2234,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--cancel-button", action=argparse.BooleanOptionalAction, default=False,
                    help="Press the SCCM Cancel button (0x083 on HS2) on an openpilot cancel or Ford lost-lead latch "
                         "(default: off)")
+    p.add_argument("--vision-stop", action=argparse.BooleanOptionalAction, default=False,
+                   help="Step the set speed down into the 23.5 mph phantom band when the e2e model asks to stop above "
+                        "it, so the phantom lead can finish the stop (default: off)")
     p.add_argument("--dashcam-lock", action=argparse.BooleanOptionalAction, default=True,
                    help="Obey BluePilot OpenpilotEnabledToggle dashcam switch (default: on)")
     p.add_argument("--op-enabled-param", default=OP_ENABLED_PARAM,
