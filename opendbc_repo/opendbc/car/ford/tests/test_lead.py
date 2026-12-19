@@ -108,6 +108,10 @@ class TestFordLead(unittest.TestCase):
       'accelerating against openpilot': (armed + [(True, 0.6, 100)], {}, P + LOST_LEAD_FAST_FRAMES - 1),
       'within LOST_LEAD_FAST_ACCEL': (armed + [(True, 0.5, 98)], {}, None),
       'openpilot accelerating': (armed + [(True, 1.5, 98)], {'accel': 0.5}, None),
+      # while openpilot is itself asking above LOST_LEAD_OWN_ACCEL the camera asking for more is a pull-away, not a
+      # lost lead (route 22: camera 1.96 vs openpilot 1.43 at 2.7 mph cancelled cruise twice)
+      'pull-away, camera above our 1.43': ([(True, 1.96, 500)], {'accel': 1.43, 'v_ego': 1.2}, None),
+      'pull-away, camera above our 0.49': ([(True, 1.96, 500)], {'accel': 0.49, 'v_ego': 1.2}, arming + 98),
       # nothing counts while the gas is pressed, but the lead stays armed
       'gas pressed': ([(True, back, P), (True, above, 300, True)], {}, None),
       'gas released': ([(True, back, P), (True, above, 300, True), (True, 1.0, 100)], {}, P + 300 + LOST_LEAD_FAST_FRAMES - 1),

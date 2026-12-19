@@ -474,7 +474,9 @@ AZIMUTH_MIN_SPEED = 1.5  # m/s, tracks the camera's 1.0 m/s path-curvature cutof
 
 # Lost lead: once armed, cruise's request held above openpilot's command for LOST_LEAD_FRAMES cancels cruise, and cruise
 # asking for more than LOST_LEAD_FAST_ACCEL (below LOST_LEAD_COAST_SPEED, LOST_LEAD_LOW_SPEED_ACCEL) while openpilot
-# asks to slow for LOST_LEAD_FAST_FRAMES. A spell back of up to LOST_LEAD_BRIDGE_FRAMES doesn't reset either
+# asks to slow for LOST_LEAD_FAST_FRAMES. The "above" count is only for openpilot asking at most LOST_LEAD_OWN_ACCEL:
+# while openpilot is itself pulling away, the camera asking for more than we do is not a lost lead. A spell back of up
+# to LOST_LEAD_BRIDGE_FRAMES doesn't reset either
 LOST_LEAD_MARGIN = 0.3  # m/s^2
 LOST_LEAD_FRAMES = round(1.0 / DT_CTRL)
 LOST_LEAD_FAST_ACCEL = 0.5  # m/s^2
@@ -489,6 +491,9 @@ LOST_LEAD_COAST_SPEED = 2.0  # m/s
 LOST_LEAD_LOW_SPEED_ACCEL = 0.9  # m/s^2
 LOST_LEAD_LOW_SPEED_COAST = -0.1  # m/s^2
 LOST_LEAD_LOW_SPEED_SLOW = -0.5  # m/s^2
+# While openpilot itself asks for more than this, a camera request above ours is just the camera ramping a pull-away
+# harder than we do (it happens from every stop: camera 1.96 vs openpilot 1.43 at 2.7 mph) - not a lost lead.
+LOST_LEAD_OWN_ACCEL = 0.5  # m/s^2
 
 
 class Lead(NamedTuple):
@@ -665,7 +670,8 @@ class LostLead:
     if v_ego < LOW_SPEED:
       coast = v_ego >= LOST_LEAD_COAST_SPEED and accel < LOST_LEAD_LOW_SPEED_SLOW
       ford_min = max(ford_min, LOST_LEAD_LOW_SPEED_COAST if coast else LOST_LEAD_LOW_SPEED_ACCEL)
-    self.above_frames, self.below_frames = self._count(armed and ford_accel > accel + LOST_LEAD_MARGIN and ford_accel > ford_min,
+    self.above_frames, self.below_frames = self._count(armed and accel <= LOST_LEAD_OWN_ACCEL
+                                                       and ford_accel > accel + LOST_LEAD_MARGIN and ford_accel > ford_min,
                                                        self.above_frames, self.below_frames)
     # a request above fast_min while openpilot asks to slow
     fast_min = LOST_LEAD_FAST_ACCEL if v_ego >= LOST_LEAD_COAST_SPEED else LOST_LEAD_LOW_SPEED_ACCEL
