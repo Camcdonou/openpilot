@@ -463,6 +463,10 @@ MIN_RANGE, MAX_RANGE = 3.5, 120.0  # m
 MIN_RANGE_RATE, MAX_RANGE_RATE = -2.5, 5.0  # m/s
 LEAD_MAX_SPEED = 10.5  # m/s (23.5 mph), the safety mode's synthetic lead speed ceiling
 MAX_AZIMUTH = 0.349  # rad, inside the safety mode's +/-0.35 rad clamp (7282..9106 wire steps)
+# the camera's object gate is far narrower than the wire clamp: in route 00000020 the IPMA kept the synthetic object at
+# 0.095 rad off-axis and dropped it at 0.063-0.106 rad (conf 1 -> 0, and it took azimuth back under ~0.03 rad to
+# re-acquire). Cap the curved-path azimuth below that so the phantom stays in what the camera has demonstrably taken
+CAMERA_AZIMUTH_MAX = 0.05  # rad
 AZIMUTH_MIN_SPEED = 1.5  # m/s, tracks the camera's 1.0 m/s path-curvature cutoff down through tight low-speed turns
 
 # Lost lead: once armed, cruise's request held above openpilot's command for LOST_LEAD_FRAMES cancels cruise, and cruise
@@ -623,8 +627,9 @@ def _clip(rng: float, range_rate: float, age: float, v_ego: float) -> Lead:
 def lead_azimuth(rng: float, v_ego: float, yaw_rate: float, orient: int = -1) -> float:
   # place the made-up lead on the vehicle's curved path so it stays inside the camera's lane corridor in bends (rad);
   # orient is the radar mounting sign from the camera's mounting table (-1 F-150/Bronco Sport/Mach-E, +1 Maverick/
-  # Explorer/Super Duty/Expedition/Mustang, 0 straight ahead when unverified)
-  return float(np.clip(-orient * 0.5 * yaw_rate / max(v_ego, AZIMUTH_MIN_SPEED) * rng, -MAX_AZIMUTH, MAX_AZIMUTH))
+  # Explorer/Super Duty/Expedition/Mustang, 0 straight ahead when unverified). Capped at CAMERA_AZIMUTH_MAX: past a
+  # few degrees the IPMA's fusion drops the object entirely (see the constant)
+  return float(np.clip(-orient * 0.5 * yaw_rate / max(v_ego, AZIMUTH_MIN_SPEED) * rng, -CAMERA_AZIMUTH_MAX, CAMERA_AZIMUTH_MAX))
 
 
 class LostLead:

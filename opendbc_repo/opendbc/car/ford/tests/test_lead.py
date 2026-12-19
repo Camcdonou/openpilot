@@ -4,7 +4,7 @@ import numpy as np
 
 from opendbc.car import DT_CTRL
 from opendbc.car.ford.lead import (
-  AZIMUTH_MIN_SPEED, DISENGAGED_BIRTH_SPEED, GAP, LEAD_MAX_SPEED, MAX_AZIMUTH, MAX_RANGE, MAX_RANGE_RATE, MIN_RANGE,
+  AZIMUTH_MIN_SPEED, CAMERA_AZIMUTH_MAX, DISENGAGED_BIRTH_SPEED, GAP, LEAD_MAX_SPEED, MAX_AZIMUTH, MAX_RANGE, MAX_RANGE_RATE, MIN_RANGE,
   MIN_RANGE_RATE, PARK_HOLD_MARGIN, PARK_HOLD_MAX_OPENING,
   PARK_MAX_CLOSING, BIRTH_HOLD, BIRTH_SPEED, FAR_RANGE, FOLLOW_CLOSING_BP,
   FOLLOW_RANGE_BP, FOLLOW_SPEED_BP, FOLLOW_TABLE, LOST_LEAD_ARMING_FRAMES, LOST_LEAD_FAST_FRAMES, LOST_LEAD_MARGIN,
@@ -252,16 +252,19 @@ class TestFordLead(unittest.TestCase):
     self.assertAlmostEqual(no_gtw_f150.range, no_gtw_mav.range, places=6)
 
   def test_lead_azimuth(self):
-    self.assertAlmostEqual(0.5 * 0.1 / 10.0 * 20.0, lead_azimuth(20.0, 10.0, 0.1, orient=-1), places=6)
-    self.assertAlmostEqual(-0.5 * 0.1 / 10.0 * 20.0, lead_azimuth(20.0, 10.0, 0.1, orient=1), places=6)
-    self.assertEqual(0.0, lead_azimuth(20.0, 10.0, 0.1, orient=0))
-    self.assertAlmostEqual(0.5 * 0.1 / AZIMUTH_MIN_SPEED * 10.0, lead_azimuth(10.0, 1.0, 0.1), places=6)
-    self.assertEqual(MAX_AZIMUTH, lead_azimuth(40.0, 8.0, 0.5, orient=-1))
-    self.assertEqual(-MAX_AZIMUTH, lead_azimuth(40.0, 8.0, 0.5, orient=1))
+    self.assertAlmostEqual(0.5 * 0.02 / 10.0 * 20.0, lead_azimuth(20.0, 10.0, 0.02, orient=-1), places=6)
+    self.assertAlmostEqual(-0.5 * 0.02 / 10.0 * 20.0, lead_azimuth(20.0, 10.0, 0.02, orient=1), places=6)
+    self.assertEqual(0.0, lead_azimuth(20.0, 10.0, 0.2, orient=0))
+    self.assertAlmostEqual(0.5 * 0.01 / AZIMUTH_MIN_SPEED * 10.0, lead_azimuth(10.0, 1.0, 0.01), places=6)
+    # the camera's object gate is a few degrees off-axis at most, so the curved-path azimuth is capped well inside the
+    # safety mode's wire bound (route 00000020: kept at 0.095 rad, dropped at 0.063-0.106 rad)
+    self.assertEqual(CAMERA_AZIMUTH_MAX, lead_azimuth(40.0, 8.0, 0.5, orient=-1))
+    self.assertEqual(-CAMERA_AZIMUTH_MAX, lead_azimuth(40.0, 8.0, 0.5, orient=1))
+    self.assertLess(CAMERA_AZIMUTH_MAX, MAX_AZIMUTH)
 
   def test_low_speed_band_bounds(self):
     # every lead the hybrid band can produce stays inside the safety mode's wire bounds: range 3.5..120 m, range rate
-    # max(-2.5, -v_ego)..+5 m/s, azimuth +/-0.349 rad
+    # max(-2.5, -v_ego)..+5 m/s, azimuth +/-0.349 rad (and inside the camera's narrower azimuth cap)
     for gap in (1, 2, 3, 4):
       for accel in (-3.5, -2.5, -1.5, -0.5, 0.0, 0.5, 2.0):
         with self.subTest(gap=gap, accel=accel):
@@ -279,7 +282,7 @@ class TestFordLead(unittest.TestCase):
             self.assertAlmostEqual(lead.v_ground, v_ego + lead.range_rate, places=6)
             for orient in (-1, 0, 1):
               for yaw_rate in (-0.5, 0.0, 0.5):
-                self.assertLessEqual(abs(lead_azimuth(lead.range, v_ego, yaw_rate, orient)), MAX_AZIMUTH + 1e-9)
+                self.assertLessEqual(abs(lead_azimuth(lead.range, v_ego, yaw_rate, orient)), CAMERA_AZIMUTH_MAX + 1e-9)
 
   def test_lost_lead_low_speed(self):
     # inside the hybrid band the low-speed thresholds govern: a request above LOST_LEAD_LOW_SPEED_ACCEL (or above

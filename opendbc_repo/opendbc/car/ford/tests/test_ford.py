@@ -230,10 +230,10 @@ class TestFordTronLongitudinal(unittest.TestCase):
         self.assertEqual([m for m in sends if m[0] == 0x186], [])
         lead_parser.update([(100_000_000, [tuple(lead_msgs[0])])])
         az = lead_parser.vl["Lead_Request"]["Lead_Azimuth"]
-        if expected_sign > 0:
-          self.assertGreater(az, 0.05)
-        elif expected_sign < 0:
-          self.assertLess(az, -0.05)
+        from opendbc.car.ford.lead import CAMERA_AZIMUTH_MAX
+        if expected_sign != 0:
+          # capped by the camera's narrow azimuth gate well before the wire bound
+          self.assertAlmostEqual(az, expected_sign * CAMERA_AZIMUTH_MAX, delta=0.002)
         else:
           self.assertAlmostEqual(az, 0.0, delta=1e-3)
 
